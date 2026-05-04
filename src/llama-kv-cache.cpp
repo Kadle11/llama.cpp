@@ -12,6 +12,12 @@
 #include <limits>
 #include <map>
 #include <stdexcept>
+#include <cerrno>
+#include <cstdlib>
+#include <sys/syscall.h>
+#include <unistd.h>
+#include <sys/mman.h>
+#include <numaif.h>
 
 static bool ggml_is_power_of_2(int n) {
     return (n & (n - 1)) == 0;
@@ -267,6 +273,34 @@ llama_kv_cache::llama_kv_cache(
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
 
         ggml_backend_buffer_clear(buf, 0);
+
+        // Optionally place KV cache pages on a specific NUMA node for migration experiments.
+        // Set LLAMA_KV_NUMA_NODE=<node> to move pages there after fault-in. Weights are unaffected.
+        // Policy is reset to MPOL_DEFAULT after moving so ripple-migrated pages stay on local node.
+        const char * numa_env = std::getenv("LLAMA_KV_NUMA_NODE");
+        if (numa_env && ggml_backend_buffer_is_host(buf)) {
+            int target_node = std::atoi(numa_env);
+            void *  base    = ggml_backend_buffer_get_base(buf);
+            size_t  sz      = ggml_backend_buffer_get_size(buf);
+            size_t  page_sz = (size_t)sysconf(_SC_PAGESIZE);
+            void *  aligned_base = (void *)((uintptr_t)base & ~(page_sz - 1));
+            size_t  aligned_sz   = (sz + ((uintptr_t)base - (uintptr_t)aligned_base) + page_sz - 1) & ~(page_sz - 1);
+            fprintf(stderr, "[dbg] base=%p sz=%zu aligned_base=%p aligned_sz=%zu page_sz=%zu\n",
+                    base, sz, aligned_base, aligned_sz, page_sz);
+            unsigned long nodemask = 1UL << target_node;
+            // Step 1: move existing pages to target node
+            long ret = syscall(SYS_mbind, aligned_base, aligned_sz, MPOL_BIND, &nodemask, sizeof(nodemask) * 8, MPOL_MF_MOVE);
+            if (ret != 0) {
+                LLAMA_LOG_WARN("%s: mbind to NUMA node %d failed (errno %d) — pages stay on default node\n",
+                               __func__, target_node, errno);
+            } else {
+                // Step 2: reset VMA policy to default so post-migration faults go to local node
+                syscall(SYS_mbind, aligned_base, aligned_sz, MPOL_DEFAULT, nullptr, 0, 0);
+                LLAMA_LOG_INFO("%s: KV buffer moved to NUMA node %d (%.2f MiB)\n",
+                               __func__, target_node, sz / 1024.0 / 1024.0);
+            }
+        }
+
         ctxs_bufs.emplace_back(std::move(ctx), buf);
     }
 

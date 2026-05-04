@@ -10,7 +10,7 @@
 #
 # Usage:
 #   ./run.sh <type> <threads> <model> [n_prompt] [n_gen] [reps] \
-#            [use_weights] [prefix_dir] [damon_bw_mb_s] [damon_nr_kdamonds]
+#            [use_weights] [prefix_dir] [damon_bw_mb_s] [damon_nr_kdamonds] [interval]
 #
 # Types:
 #   0: NoTier   1: TPP   2: DAMON   3: Nomad   4: Colloid
@@ -50,7 +50,7 @@ export PROLOGUE_OFFLINE_RSOC=0
 # Args
 # --------------------------------------------------------------------------
 if [ "$#" -lt 3 ]; then
-  echo "Usage: $0 <type> <threads> <model> [n_prompt] [n_gen] [reps] [use_weights] [prefix_dir] [damon_bw_mb_s] [damon_nr_kdamonds]"
+  echo "Usage: $0 <type> <threads> <model> [n_prompt] [n_gen] [reps] [use_weights] [prefix_dir] [damon_bw_mb_s] [damon_nr_kdamonds] [interval]"
   echo ""
   echo "  type              Tier management policy"
   echo "  threads           CPU thread count for numactl pinning"
@@ -63,6 +63,7 @@ if [ "$#" -lt 3 ]; then
   echo "  prefix_dir        Optional result directory prefix"
   echo "  damon_bw_mb_s     DAMON migrate bandwidth budget in MB/s (default: 16384)"
   echo "  damon_nr_kdamonds Number of kdamond workers (default: 16)"
+  echo "  interval          Print windowed t/s every N tokens to intra.log (default: 0=off)"
   echo ""
   echo "Types:"
   for k in $(echo "${!sysmap[@]}" | tr ' ' '\n' | sort -n); do
@@ -81,6 +82,7 @@ LB_USE_WEIGHTS=${7:-1}
 PREFIX_DIR=${8:-}
 DAMON_BW_MB_S=${9:-16384}
 DAMON_NR_KDAMONDS=${10:-16}
+LB_INTERVAL=${11:-0}
 
 LB_BIN="$LLAMADIR/build/bin/llama-bench"
 TIME_SUFFIX=$(date +"%Y%m%d-%H%M%S")

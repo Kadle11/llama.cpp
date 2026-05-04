@@ -354,6 +354,7 @@ struct cmd_params {
     int                              delay;
     bool                             verbose;
     bool                             progress;
+    int                              interval;
     bool                             no_warmup;
     output_formats                   output_format;
     output_formats                   output_format_stderr;
@@ -398,6 +399,7 @@ static const cmd_params cmd_params_defaults = {
     /* delay                */ 0,
     /* verbose              */ false,
     /* progress             */ false,
+    /* interval             */ 0,
     /* no_warmup            */ false,
     /* output_format        */ MARKDOWN,
     /* output_format_stderr */ NONE,
@@ -417,6 +419,7 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("  --list-devices                              list available devices and exit\n");
     printf("  -v, --verbose                               verbose output\n");
     printf("  --progress                                  print test progress indicators\n");
+    printf("  --interval <n>                              print windowed t/s to stderr every N tokens during pp/tg (csv: intra_rep,epoch_s,tokens_done/total,phase,t_s)\n");
     printf("  --no-warmup                                 skip warmup runs before benchmarking\n");
     printf("  -fitt, --fit-target <MiB>                   fit model to device memory with this margin per device in MiB (default: off)\n");
     printf("  -fitc, --fit-ctx <n>                        minimum ctx size for --fit-target (default: 4096)\n");
@@ -512,6 +515,7 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
     params.prio                 = cmd_params_defaults.prio;
     params.delay                = cmd_params_defaults.delay;
     params.progress             = cmd_params_defaults.progress;
+    params.interval             = cmd_params_defaults.interval;
     params.no_warmup            = cmd_params_defaults.no_warmup;
 
     if (const char * env = getenv("HF_TOKEN")) {
@@ -968,6 +972,9 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                 params.verbose = true;
             } else if (arg == "--progress") {
                 params.progress = true;
+            } else if (arg == "--interval") {
+                if (++i >= argc) { invalid_param = true; break; }
+                params.interval = std::atoi(argv[i]);
             } else if (arg == "--no-warmup") {
                 params.no_warmup = true;
             } else if (arg == "-fitt" || arg == "--fit-target") {
@@ -2062,7 +2069,7 @@ struct ctx_state {
     std::vector<uint8_t> buf; // the llama_context state buffer
 };
 
-static bool test_prompt(llama_context * ctx, int n_prompt, int n_batch, int n_threads) {
+static bool test_prompt(llama_context * ctx, int n_prompt, int n_batch, int n_threads, int interval = 0) {
     llama_set_n_threads(ctx, n_threads, n_threads);
 
     const llama_model * model   = llama_get_model(ctx);
@@ -2071,7 +2078,9 @@ static bool test_prompt(llama_context * ctx, int n_prompt, int n_batch, int n_th
 
     std::vector<llama_token> tokens(n_batch);
 
-    int n_processed = 0;
+    int      n_processed = 0;
+    uint64_t win_start   = (interval > 0) ? get_time_ns() : 0;
+    int      win_count   = 0;
 
     while (n_processed < n_prompt) {
         int n_tokens = std::min(n_prompt - n_processed, n_batch);
@@ -2085,13 +2094,26 @@ static bool test_prompt(llama_context * ctx, int n_prompt, int n_batch, int n_th
             return false;
         }
         n_processed += n_tokens;
+
+        if (interval > 0) {
+            win_count += n_tokens;
+            if (win_count >= interval) {
+                uint64_t now = get_time_ns();
+                double   ts  = 1e9 * win_count / (double)(now - win_start);
+                fprintf(stderr, "intra_rep,%ld,%d/%d,pp,%.3f\n",
+                        (long)std::time(nullptr), n_processed, n_prompt, ts);
+                fflush(stderr);
+                win_start = now;
+                win_count = 0;
+            }
+        }
     }
 
     llama_synchronize(ctx);
     return true;
 }
 
-static bool test_gen(llama_context * ctx, int n_gen, int n_threads) {
+static bool test_gen(llama_context * ctx, int n_gen, int n_threads, int interval = 0) {
     llama_set_n_threads(ctx, n_threads, n_threads);
 
     const llama_model * model   = llama_get_model(ctx);
@@ -2099,6 +2121,9 @@ static bool test_gen(llama_context * ctx, int n_gen, int n_threads) {
     const int32_t       n_vocab = llama_vocab_n_tokens(vocab);
 
     llama_token token = llama_vocab_get_add_bos(vocab) ? llama_vocab_bos(vocab) : std::rand() % n_vocab;
+
+    uint64_t win_start = (interval > 0) ? get_time_ns() : 0;
+    int      win_count = 0;
 
     for (int i = 0; i < n_gen; i++) {
         int res = llama_decode(ctx, llama_batch_get_one(&token, 1));
@@ -2108,6 +2133,16 @@ static bool test_gen(llama_context * ctx, int n_gen, int n_threads) {
         }
         llama_synchronize(ctx);
         token = std::rand() % n_vocab;
+
+        if (interval > 0 && ++win_count >= interval) {
+            uint64_t now = get_time_ns();
+            double   ts  = 1e9 * win_count / (double)(now - win_start);
+            fprintf(stderr, "intra_rep,%ld,%d/%d,tg,%.3f\n",
+                    (long)std::time(nullptr), i + 1, n_gen, ts);
+            fflush(stderr);
+            win_start = now;
+            win_count = 0;
+        }
     }
     return true;
 }
@@ -2372,7 +2407,7 @@ int main(int argc, char ** argv) {
                     fprintf(stderr, "llama-bench: benchmark %d/%zu: prompt run %d/%d\n", params_idx, params_count,
                             i + 1, params.reps);
                 }
-                bool res = test_prompt(ctx, t.n_prompt, t.n_batch, t.n_threads);
+                bool res = test_prompt(ctx, t.n_prompt, t.n_batch, t.n_threads, params.interval);
                 if (!res) {
                     fprintf(stderr, "%s: error: failed to run prompt\n", __func__);
                     llama_free(ctx);
@@ -2385,7 +2420,7 @@ int main(int argc, char ** argv) {
                     fprintf(stderr, "llama-bench: benchmark %d/%zu: generation run %d/%d\n", params_idx, params_count,
                             i + 1, params.reps);
                 }
-                bool res = test_gen(ctx, t.n_gen, t.n_threads);
+                bool res = test_gen(ctx, t.n_gen, t.n_threads, params.interval);
                 if (!res) {
                     fprintf(stderr, "%s: error: failed to run gen\n", __func__);
                     llama_free(ctx);

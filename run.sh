@@ -141,6 +141,7 @@ echo "  n_gen:            $LB_N_GEN"
 echo "  reps:             $LB_REPS"
 echo "  use_weights:      $LB_USE_WEIGHTS  (mmap=$(( 1 - LB_USE_WEIGHTS )))"
 echo "  size_mb:          $SIZE_MB"
+echo "  interval:         $LB_INTERVAL  (0=off; >0: windowed t/s every N tokens → intra.log)"
 echo "  remote_numa:      $RSOC  (KV cache via LLAMA_KV_NUMA_NODE)"
 if (( LB_USE_WEIGHTS )); then
   echo "  weights_numa:     $RSOC  (weights via LLAMA_WEIGHTS_NUMA_NODE, mmap disabled)"
@@ -180,12 +181,13 @@ run() {
 
   local pgf="${output_dir}/pgstat.log"
   local outf="${output_dir}/out.log"
+  local intraf="${output_dir}/intra.log"
   local timef="${output_dir}/time.log"
   local sarf="${output_dir}/sar.log"
   local pgmapf="${output_dir}/pgmap.log"
   local zonef="${output_dir}/zone.log"
 
-  truncate_logs "$outf" "$pgf" "$timef" "$sarf" "$pgmapf" "$zonef"
+  truncate_logs "$outf" "$intraf" "$pgf" "$timef" "$sarf" "$pgmapf" "$zonef"
 
   local mmap_flag=$(( 1 - LB_USE_WEIGHTS ))
 
@@ -208,6 +210,7 @@ run() {
     if (( LB_USE_WEIGHTS )); then
       echo "weights_numa_node=$RSOC"
     fi
+    echo "interval=$LB_INTERVAL"
     if [[ $ttype == 2 || $ttype == 11 || $ttype == 9 || $ttype == 6 ]]; then
       echo "damon_local_numa=$LSOC"
       echo "damon_remote_numa=$RSOC"
@@ -238,9 +241,14 @@ run() {
     weights_env=(env LLAMA_WEIGHTS_NUMA_NODE="$RSOC")
   fi
 
+  local interval_flag=()
+  if (( LB_INTERVAL > 0 )); then
+    interval_flag=(--interval "$LB_INTERVAL")
+  fi
+
   set -x
   numactl -C "$MB_CORES" \
-    env LLAMA_KV_NUMA_NODE="$RSOC" LLAMA_WEIGHTS_NUMA_NODE=$RSOC \
+    env LLAMA_KV_NUMA_NODE="$RSOC" \
     "${weights_env[@]}" \
     "$LB_BIN" \
       -m  "$LB_MODEL" \
@@ -251,7 +259,8 @@ run() {
       -mmp "$mmap_flag" \
       --no-warmup \
       -o  csv \
-  > "$outf" 2>&1 &
+      "${interval_flag[@]}" \
+  > "$outf" 2>"$intraf" &
   set +x
 
   local lb_pid=$!

@@ -33,6 +33,11 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <cerrno>
+#include <cstdlib>
+#include <sys/syscall.h>
+#include <unistd.h>
+#include <numaif.h>
 
 static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params & params) {
     switch (arch) {
@@ -1535,6 +1540,39 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     for (auto & [ctx, buf_map] : ctx_buf_maps) {
         if (!ml.load_all_data(ctx, buf_map, use_mlock ? &pimpl->mlock_mmaps : NULL, params.progress_callback, params.progress_callback_user_data)) {
             return false;
+        }
+    }
+
+    // Optionally move weight pages to a specific NUMA node for migration experiments.
+    // Only effective when mmap is disabled (-mmp 0) so weights are in anonymous memory.
+    // Set LLAMA_WEIGHTS_NUMA_NODE=<node> to activate.
+    const char * weights_numa_env = std::getenv("LLAMA_WEIGHTS_NUMA_NODE");
+    if (weights_numa_env && !ml.use_mmap) {
+        int target_node = std::atoi(weights_numa_env);
+        unsigned long nodemask = 1UL << target_node;
+        size_t page_sz = (size_t)sysconf(_SC_PAGESIZE);
+        size_t total_moved = 0;
+        for (auto & [ctx_ptr, bufs] : pimpl->ctxs_bufs) {
+            for (auto & buf : bufs) {
+                if (!ggml_backend_buffer_is_host(buf.get())) {
+                    continue;
+                }
+                void * base = ggml_backend_buffer_get_base(buf.get());
+                size_t sz   = ggml_backend_buffer_get_size(buf.get());
+                void * aligned_base = (void *)((uintptr_t)base & ~(page_sz - 1));
+                size_t aligned_sz   = (sz + ((uintptr_t)base - (uintptr_t)aligned_base) + page_sz - 1) & ~(page_sz - 1);
+                long ret = syscall(SYS_mbind, aligned_base, aligned_sz, MPOL_BIND, &nodemask, sizeof(nodemask) * 8, MPOL_MF_MOVE);
+                if (ret != 0) {
+                    LLAMA_LOG_WARN("%s: mbind weights to NUMA node %d failed (errno %d)\n", __func__, target_node, errno);
+                } else {
+                    syscall(SYS_mbind, aligned_base, aligned_sz, MPOL_DEFAULT, nullptr, 0, 0);
+                    total_moved += sz;
+                }
+            }
+        }
+        if (total_moved > 0) {
+            LLAMA_LOG_INFO("%s: weights moved to NUMA node %d (%.2f GiB)\n",
+                           __func__, target_node, total_moved / 1024.0 / 1024.0 / 1024.0);
         }
     }
 
